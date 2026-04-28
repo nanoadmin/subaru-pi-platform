@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import threading
 import time
 from collections import deque
@@ -23,6 +24,7 @@ DEFAULT_RECORDS_FILE = os.path.join(os.path.dirname(__file__), "lap_records.json
 DRIVER_NAMES = ["Beerens", "Frenchy", "Dave", "Noah", "Stig"]
 MAX_TRACK_ERROR_M = 120.0
 MIN_VALID_LAP_SEC = 20.0
+DEFAULT_SPLIT_FRACTIONS = [1.0 / 3.0, 2.0 / 3.0, 1.0]
 
 INDEX_HTML = """<!doctype html>
 <html>
@@ -238,6 +240,74 @@ INDEX_HTML = """<!doctype html>
       background-size: 6px 6px;
       box-shadow: 0 1px 3px rgba(0,0,0,0.55);
     }
+    #simToggleWrap {
+      position: absolute;
+      right: 8px;
+      bottom: 8px;
+      z-index: 1250;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(8, 13, 20, 0.88);
+      backdrop-filter: blur(1px);
+      box-shadow: 0 2px 10px rgba(0,0,0,0.45);
+      font-family: Rajdhani, sans-serif;
+    }
+    #simToggleText {
+      font-size: 11px;
+      letter-spacing: 0.9px;
+      color: var(--text);
+    }
+    #simToggleState {
+      font-size: 10px;
+      color: var(--muted);
+      min-width: 32px;
+      text-align: right;
+    }
+    .simSwitch {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 22px;
+    }
+    .simSwitch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .simSlider {
+      position: absolute;
+      cursor: pointer;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background-color: #3a465a;
+      border: 1px solid rgba(255,255,255,0.22);
+      transition: .2s;
+      border-radius: 999px;
+    }
+    .simSlider:before {
+      position: absolute;
+      content: '';
+      height: 16px;
+      width: 16px;
+      left: 2px;
+      top: 2px;
+      background-color: #edf3ff;
+      transition: .2s;
+      border-radius: 50%;
+    }
+    .simSwitch input:checked + .simSlider {
+      background: linear-gradient(135deg, rgba(255,95,31,0.75), rgba(0,210,195,0.7));
+      border-color: rgba(255,255,255,0.38);
+    }
+    .simSwitch input:checked + .simSlider:before {
+      transform: translateX(20px);
+    }
     @media (max-width: 520px) {
       #hud {
         width: 100vw;
@@ -251,7 +321,7 @@ INDEX_HTML = """<!doctype html>
     <div style=\"position:relative\">
       <div id=\"header\">
         <div>
-          <div id=\"title\">WANNEROO RACE HUD</div>
+          <div id=\"title\">RACE HUD</div>
           <div id=\"sub\">Waiting for GPS...</div>
         </div>
         <div id=\"headerRight\">
@@ -266,6 +336,14 @@ INDEX_HTML = """<!doctype html>
         </div>
       </div>
       <div id=\"map\"></div>
+      <div id="simToggleWrap">
+        <span id="simToggleText">GPS SIM</span>
+        <label class="simSwitch">
+          <input id="simToggle" type="checkbox" />
+          <span class="simSlider"></span>
+        </label>
+        <span id="simToggleState">--</span>
+      </div>
     </div>
     <div id=\"timing\">
       <div id=\"splitDeltaCard\" class=\"card span2\">
@@ -344,6 +422,10 @@ INDEX_HTML = """<!doctype html>
     async function initMap() {
       const metaResp = await fetch('/meta', { cache: 'no-store' });
       const meta = await metaResp.json();
+      const title = document.getElementById('title');
+      if (title) {
+        title.textContent = meta.display_title || (meta.track_name ? `${meta.track_name.toUpperCase()} RACE HUD` : 'RACE HUD');
+      }
 
       const center = meta.center || [-31.6654, 115.7895];
       map = L.map('map', { zoomControl: false }).setView(center, 16.4);
@@ -459,9 +541,46 @@ INDEX_HTML = """<!doctype html>
       });
     }
 
+    function updateSimToggleUi(status) {
+      const t = document.getElementById('simToggle');
+      const state = document.getElementById('simToggleState');
+      if (!t || !state) return;
+      const on = !!(status && status.enabled);
+      t.checked = on;
+      state.textContent = on ? 'ON' : 'OFF';
+      state.style.color = on ? '#8bf0b6' : '#ffd08a';
+    }
+
+    async function refreshSimStatus() {
+      const r = await fetch('/sim/status', { cache: 'no-store' });
+      if (!r.ok) return;
+      const status = await r.json();
+      updateSimToggleUi(status);
+    }
+
+    async function setSimEnabled(enabled) {
+      const r = await fetch('/sim/set', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !!enabled }),
+      });
+      if (!r.ok) throw new Error('failed to set sim mode');
+      const status = await r.json();
+      updateSimToggleUi(status);
+    }
+
     function initControls() {
       const select = document.getElementById('driverSelect');
       const resetBtn = document.getElementById('resetBtn');
+      const simToggle = document.getElementById('simToggle');
+      if (simToggle) {
+        simToggle.addEventListener('change', async () => {
+          simToggle.disabled = true;
+          try { await setSimEnabled(simToggle.checked); } catch (_) {}
+          try { await refreshSimStatus(); } catch (_) {}
+          simToggle.disabled = false;
+        });
+      }
       select.addEventListener('change', async () => {
         if (suppressDriverChangeEvent) return;
         try { await setDriver(select.value); } catch (_) {}
@@ -503,7 +622,9 @@ INDEX_HTML = """<!doctype html>
 
     initMap().then(() => {
       initControls();
-      setInterval(poll, 100);
+      refreshSimStatus().catch(() => {});
+      setInterval(poll, 200);
+      setInterval(() => { refreshSimStatus().catch(() => {}); }, 2000);
       poll();
     });
   </script>
@@ -512,8 +633,28 @@ INDEX_HTML = """<!doctype html>
 """
 
 
+def normalise_split_fractions(raw: Any) -> List[float]:
+    if not isinstance(raw, list) or len(raw) != 3:
+        return DEFAULT_SPLIT_FRACTIONS[:]
+    try:
+        fractions = [float(v) for v in raw]
+    except Exception:
+        return DEFAULT_SPLIT_FRACTIONS[:]
+    if not (0.0 < fractions[0] < fractions[1] < fractions[2] <= 1.0):
+        return DEFAULT_SPLIT_FRACTIONS[:]
+    return fractions
+
+
 class TrackGeometry:
-    def __init__(self, points: List[Tuple[float, float]]):
+    def __init__(
+        self,
+        points: List[Tuple[float, float]],
+        name: str = "",
+        slug: str = "",
+        source: str = "",
+        display_title: str = "",
+        split_fractions: Optional[List[float]] = None,
+    ):
         if len(points) < 4:
             raise ValueError("track needs at least 4 points")
 
@@ -521,6 +662,11 @@ class TrackGeometry:
             points = points + [points[0]]
 
         self.points = points
+        self.name = name.strip() or "Race Track"
+        self.slug = slug.strip() or "track"
+        self.source = source.strip()
+        self.display_title = display_title.strip()
+        self.split_fractions = split_fractions[:] if split_fractions else DEFAULT_SPLIT_FRACTIONS[:]
         self.lat0 = sum(p[0] for p in points) / len(points)
         self.m_per_deg_lat = 111132.92
         self.m_per_deg_lon = 111412.84 * math.cos(math.radians(self.lat0))
@@ -586,9 +732,10 @@ class TrackGeometry:
 
 
 class LapTiming:
-    def __init__(self, lap_len_m: float):
+    def __init__(self, lap_len_m: float, split_fractions: Optional[List[float]] = None):
         self.lap_len_m = lap_len_m
-        self.split_dist = [lap_len_m / 3.0, (2.0 * lap_len_m) / 3.0, lap_len_m]
+        fractions = split_fractions[:] if split_fractions else DEFAULT_SPLIT_FRACTIONS[:]
+        self.split_dist = [lap_len_m * fraction for fraction in fractions]
         self.lap_count = 0
         self.armed = False
         self.lap_start_ts = 0.0
@@ -1008,7 +1155,7 @@ class SharedState:
         self.influx = influx
 
     def _new_timing_for_driver(self, driver: str) -> LapTiming:
-        timing = LapTiming(self.track.total_len_m)
+        timing = LapTiming(self.track.total_len_m, self.track.split_fractions)
         bench = self.records.driver_benchmarks(driver)
         recent = self.records.driver_recent(driver)
         timing.apply_benchmarks(
@@ -1027,10 +1174,7 @@ class SharedState:
         lat = float(payload["lat"])
         lon = float(payload["lon"])
         s_m, self.last_seg_idx, err_m = self.track.project(lat, lon, self.last_seg_idx)
-
-        # Reject obvious off-track GPS outliers so trail/timing do not spike.
-        if err_m > MAX_TRACK_ERROR_M:
-            return
+        on_track = err_m <= MAX_TRACK_ERROR_M
 
         ts_ns = payload.get("ts_ns")
         if isinstance(ts_ns, int) and ts_ns > 0:
@@ -1041,9 +1185,24 @@ class SharedState:
         with self.lock:
             driver = self.active_driver
             timing_state = self.timings[driver]
+            session_id = self.records.current_session_id(driver)
+
+            # Always update latest/history so map can show real-world location even when off-track.
+            if not on_track:
+                row = dict(payload)
+                row["track_s_m"] = None
+                row["lap_distance_m"] = None
+                row["track_error_m"] = err_m
+                row["driver"] = driver
+                row["off_track"] = True
+                self.latest = row
+                self.seq += 1
+                self.history.append({"lat": lat, "lon": lon})
+                self._timing_snapshot = timing_state.snapshot(ts_sec)
+                return
+
             prev_splits = timing_state.current_splits[:]
             timing, completed_lap = timing_state.update(ts_sec, s_m)
-            session_id = self.records.current_session_id(driver)
 
             # Emit split events when each split is crossed.
             for idx in range(3):
@@ -1102,6 +1261,7 @@ class SharedState:
             row["lap_distance_m"] = timing_state.lap_progress_m if timing_state.armed else None
             row["track_error_m"] = err_m
             row["driver"] = driver
+            row["off_track"] = False
 
             self.latest = row
             self.seq += 1
@@ -1133,7 +1293,7 @@ class SharedState:
     def snapshot(self):
         with self.lock:
             latest = self.latest.copy() if self.latest else None
-            history = list(self.history)
+            history = list(self.history)[-240:]
             seq = self.seq
             active_driver = self.active_driver
             timing_state = self.timings[active_driver]
@@ -1176,19 +1336,187 @@ class SharedState:
             }
 
     def meta(self):
-        splits = [
-            self.track.point_at_s(self.track.total_len_m / 3.0),
-            self.track.point_at_s((2.0 * self.track.total_len_m) / 3.0),
-            self.track.point_at_s(self.track.total_len_m),
-        ]
+        splits = [self.track.point_at_s(self.track.total_len_m * fraction) for fraction in self.track.split_fractions]
         center = self.track.point_at_s(self.track.total_len_m / 2.0)
         return {
+            "track_name": self.track.name,
+            "track_slug": self.track.slug,
+            "display_title": self.track.display_title,
+            "source": self.track.source,
             "track_points": [[lat, lon] for (lat, lon) in self.track.points],
             "start_point": [self.track.points[0][0], self.track.points[0][1]],
             "split_points": [[lat, lon] for (lat, lon) in splits],
+            "split_fractions": self.track.split_fractions,
             "lap_length_m": self.track.total_len_m,
             "center": [center[0], center[1]],
         }
+
+
+
+class SimulatorController:
+    def __init__(
+        self,
+        python_bin: str,
+        sim_script: str,
+        mqtt_host: str,
+        mqtt_port: int,
+        mqtt_topic: str,
+        rate_hz: float,
+        speed_mps: float,
+        sim_service: str,
+        live_script: str,
+        live_service: str,
+        live_serial_port: str,
+        live_baud: int,
+    ):
+        self.python_bin = python_bin
+        self.sim_script = sim_script
+        self.mqtt_host = mqtt_host
+        self.mqtt_port = mqtt_port
+        self.mqtt_topic = mqtt_topic
+        self.rate_hz = rate_hz
+        self.speed_mps = speed_mps
+        self.sim_service = sim_service.strip()
+        self.live_script = live_script
+        self.live_service = live_service.strip()
+        self.live_serial_port = live_serial_port
+        self.live_baud = int(live_baud)
+        self.lock = threading.Lock()
+        self.proc_sim: Optional[subprocess.Popen] = None
+        self.proc_live: Optional[subprocess.Popen] = None
+
+    def _pgrep_script(self, script: str) -> List[int]:
+        try:
+            cp = subprocess.run(["pgrep", "-f", script], capture_output=True, text=True, check=False)
+            out = (cp.stdout or "").strip()
+            if not out:
+                return []
+            return [int(row) for row in out.splitlines() if row.strip().isdigit()]
+        except Exception:
+            return []
+
+    def _kill_script(self, script: str):
+        try:
+            subprocess.run(["pkill", "-f", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except Exception:
+            pass
+
+    def _service_exists(self, service: str) -> bool:
+        if not service:
+            return False
+        cp = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", service], capture_output=True, text=True, check=False)
+        return (cp.stdout or "").strip() == "loaded"
+
+    def _service_active(self, service: str) -> bool:
+        if not self._service_exists(service):
+            return False
+        cp = subprocess.run(["systemctl", "is-active", service], capture_output=True, text=True, check=False)
+        return cp.returncode == 0 and (cp.stdout or "").strip() == "active"
+
+    def _service_cmd(self, service: str, action: str) -> bool:
+        if not self._service_exists(service):
+            return False
+        cp = subprocess.run(["sudo", "-n", "systemctl", action, service], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return cp.returncode == 0
+
+    def _sim_active(self) -> bool:
+        # Truth source is actual process presence; service state can be transient/stale.
+        return bool(self._pgrep_script(self.sim_script))
+
+    def _live_active(self) -> bool:
+        # Truth source is actual process presence; service state can be transient/stale.
+        return bool(self._pgrep_script(self.live_script))
+
+    def _start_sim(self):
+        if self._service_exists(self.sim_service):
+            self._service_cmd(self.sim_service, "start")
+            return
+        if self.proc_sim is not None and self.proc_sim.poll() is None:
+            return
+        if self._pgrep_script(self.sim_script):
+            return
+        cmd = [
+            self.python_bin,
+            self.sim_script,
+            "--mqtt-host", self.mqtt_host,
+            "--mqtt-port", str(self.mqtt_port),
+            "--mqtt-topic", self.mqtt_topic,
+            "--rate-hz", str(self.rate_hz),
+            "--speed-mps", str(self.speed_mps),
+        ]
+        self.proc_sim = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def _stop_sim(self):
+        if self._service_exists(self.sim_service):
+            self._service_cmd(self.sim_service, "stop")
+        if self.proc_sim is not None and self.proc_sim.poll() is None:
+            try:
+                self.proc_sim.terminate()
+                self.proc_sim.wait(timeout=2)
+            except Exception:
+                try:
+                    self.proc_sim.kill()
+                except Exception:
+                    pass
+        self.proc_sim = None
+        self._kill_script(self.sim_script)
+
+    def _start_live(self):
+        if self._service_exists(self.live_service):
+            self._service_cmd(self.live_service, "start")
+            return
+        if self.proc_live is not None and self.proc_live.poll() is None:
+            return
+        if self._pgrep_script(self.live_script):
+            return
+        cmd = [
+            self.python_bin,
+            self.live_script,
+            "--serial-port", self.live_serial_port,
+            "--baud", str(self.live_baud),
+            "--mqtt-host", self.mqtt_host,
+            "--mqtt-port", str(self.mqtt_port),
+            "--mqtt-topic", self.mqtt_topic,
+        ]
+        self.proc_live = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def _stop_live(self):
+        if self._service_exists(self.live_service):
+            self._service_cmd(self.live_service, "stop")
+        if self.proc_live is not None and self.proc_live.poll() is None:
+            try:
+                self.proc_live.terminate()
+                self.proc_live.wait(timeout=2)
+            except Exception:
+                try:
+                    self.proc_live.kill()
+                except Exception:
+                    pass
+        self.proc_live = None
+        self._kill_script(self.live_script)
+
+    def status(self) -> Dict[str, Any]:
+        sim_on = self._sim_active()
+        live_on = self._live_active()
+        source = "sim" if sim_on else ("live" if live_on else "none")
+        return {"enabled": sim_on, "source": source, "live_active": live_on}
+
+    def set_enabled(self, enabled: bool) -> Dict[str, Any]:
+        with self.lock:
+            if enabled:
+                self._stop_live()
+                self._start_sim()
+            else:
+                self._stop_sim()
+                self._start_live()
+            for _ in range(12):
+                st = self.status()
+                if enabled and st.get("enabled"):
+                    break
+                if not enabled and st.get("source") == "live":
+                    break
+                time.sleep(0.1)
+            return self.status()
 
 
 def load_track(path: str) -> TrackGeometry:
@@ -1198,10 +1526,22 @@ def load_track(path: str) -> TrackGeometry:
     if not isinstance(points, list):
         raise ValueError("track file missing 'points' list")
     parsed = [(float(p["lat"]), float(p["lon"])) for p in points]
-    return TrackGeometry(parsed)
+    name = str(data.get("name") or Path(path).stem.replace("_", " ").title())
+    slug = str(data.get("slug") or Path(path).stem).strip().lower().replace("_", "-").replace(" ", "-")
+    source = str(data.get("source") or "")
+    display_title = str(data.get("display_title") or "")
+    split_fractions = normalise_split_fractions(data.get("split_fractions"))
+    return TrackGeometry(
+        parsed,
+        name=name,
+        slug=slug,
+        source=source,
+        display_title=display_title,
+        split_fractions=split_fractions,
+    )
 
 
-def build_handler(state: SharedState):
+def build_handler(state: SharedState, sim: SimulatorController):
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status: int, content: bytes, content_type: str):
             self.send_response(status)
@@ -1226,6 +1566,11 @@ def build_handler(state: SharedState):
 
             if path == "/meta":
                 data = json.dumps(state.meta(), separators=(",", ":")).encode("utf-8")
+                self._send(HTTPStatus.OK, data, "application/json")
+                return
+
+            if path == "/sim/status":
+                data = json.dumps(sim.status(), separators=(",", ":")).encode("utf-8")
                 self._send(HTTPStatus.OK, data, "application/json")
                 return
 
@@ -1272,6 +1617,17 @@ def build_handler(state: SharedState):
                 self._send(HTTPStatus.OK, data, "application/json")
                 return
 
+            if path == "/sim/set":
+                enabled = payload.get("enabled")
+                if isinstance(enabled, str):
+                    enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+                if not isinstance(enabled, bool):
+                    self._send(HTTPStatus.BAD_REQUEST, b"missing enabled", "text/plain; charset=utf-8")
+                    return
+                data = json.dumps(sim.set_enabled(enabled), separators=(",", ":")).encode("utf-8")
+                self._send(HTTPStatus.OK, data, "application/json")
+                return
+
             self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain; charset=utf-8")
 
         def log_message(self, fmt, *args):
@@ -1291,6 +1647,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--track-file", default=DEFAULT_TRACK_FILE)
     p.add_argument("--records-file", default=DEFAULT_RECORDS_FILE)
     p.add_argument("--events-topic-base", default="drivers")
+    p.add_argument("--sim-python", default="/usr/bin/python3")
+    p.add_argument("--sim-script", default=os.path.join(os.path.dirname(__file__), "gps_wanneroo_sim.py"))
+    p.add_argument("--sim-rate-hz", type=float, default=5.0)
+    p.add_argument("--sim-speed-mps", type=float, default=36.0)
+    p.add_argument("--sim-service", default="wrx-gps-wanneroo-sim.service")
+    p.add_argument("--live-script", default=os.path.join(os.path.dirname(__file__), "gps_to_mqtt_fast.py"))
+    p.add_argument("--live-service", default="wrx-gps-live.service")
+    p.add_argument("--live-serial-port", default="/dev/ttyS0")
+    p.add_argument("--live-baud", type=int, default=9600)
     p.add_argument("--influx-enabled", action="store_true")
     p.add_argument("--influx-url", default="http://127.0.0.1:8086")
     p.add_argument("--influx-db", default="subaru")
@@ -1325,6 +1690,23 @@ def main() -> int:
     )
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    client.reconnect_delay_set(min_delay=1, max_delay=5)
+    client.enable_logger()
+
+    sim = SimulatorController(
+        python_bin=args.sim_python,
+        sim_script=args.sim_script,
+        mqtt_host=args.mqtt_host,
+        mqtt_port=args.mqtt_port,
+        mqtt_topic=args.mqtt_topic,
+        rate_hz=args.sim_rate_hz,
+        speed_mps=args.sim_speed_mps,
+        sim_service=args.sim_service,
+        live_script=args.live_script,
+        live_service=args.live_service,
+        live_serial_port=args.live_serial_port,
+        live_baud=args.live_baud,
+    )
 
     state = SharedState(
         args.mqtt_topic,
@@ -1350,13 +1732,28 @@ def main() -> int:
         except Exception:
             return
 
+    def on_connect(c, _userdata, _flags, _reason_code, _properties=None):
+        # Always resubscribe after reconnect; broker sessions may be lost.
+        try:
+            c.subscribe(args.mqtt_topic, qos=0)
+        except Exception as exc:
+            print(f"MQTT subscribe failed: {exc}")
+
+    def on_disconnect(_c, _userdata, _disconnect_flags, reason_code, _properties=None):
+        # Network reconnect is handled by paho loop_start + reconnect_delay_set.
+        try:
+            print(f"MQTT disconnected: reason={reason_code}")
+        except Exception:
+            pass
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
     client.on_message = on_message
 
-    client.connect(args.mqtt_host, args.mqtt_port, keepalive=20)
-    client.subscribe(args.mqtt_topic, qos=0)
+    client.connect_async(args.mqtt_host, args.mqtt_port, keepalive=20)
     client.loop_start()
 
-    handler = build_handler(state)
+    handler = build_handler(state, sim)
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
 
     try:
