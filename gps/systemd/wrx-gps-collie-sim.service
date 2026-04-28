@@ -1,0 +1,15 @@
+[Unit]
+Description=WRX Collie Long GPS Simulator (MQTT publisher)
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/subaru-pi-platform/gps
+ExecStart=/usr/bin/python3 /home/pi/subaru-pi-platform/gps/gps_collie_sim.py --mqtt-host 127.0.0.1 --mqtt-port 1883 --mqtt-topic subaru/gps --rate-hz 5 --speed-mps 36
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
